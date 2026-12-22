@@ -19,12 +19,10 @@ struct Cursor {
   Connection connection;
   std::optional<Stream> stream;
   std::deque<Batch> requests;
-  Cursor(const Options& options, const std::atomic<bool>& stop) : cancelled(stop), connection(options) {}
+  Cursor(const Options& options, const std::atomic<bool>& stop, std::stop_token token)
+      : cancelled(stop), connection(options, token) {}
   ~Cursor() {
-    if (stream) try {
-        std::visit([](auto& s) { s.cancel(); }, *stream);
-      } catch (...) {
-      }
+    if (stream) connection.Abandon(*stream);
   }
   Item Next() {
     for (;;) {
@@ -35,9 +33,10 @@ struct Cursor {
         requests.pop_front();
         if (cancelled) return {};
       }
-      auto batch = std::visit([](auto& s) { return s.finished() ? Item{} : s.tick(); }, *stream);
+      auto batch =
+          std::visit([](auto& s) { return s.finished(); }, *stream) ? Item{} : connection.Tick(*stream);
       if (batch) return batch;
-      std::visit([](auto& s) { s.close(); }, *stream);
+      connection.Close(*stream);
       stream.reset();
     }
   }
@@ -93,6 +92,8 @@ struct Page {
 
 struct Source final : quixote::BatchSource {
   std::atomic<bool> cancelled{false};
+  std::stop_source stop;
+  std::jthread interrupt;
   Options options;
   Fields params;
   quixote::Schema output;
@@ -110,7 +111,7 @@ struct Source final : quixote::BatchSource {
   bool cached = false;
   const quixote::Schema& schema() const override { return output; }
   void Plan() {
-    if (!planner) planner = std::make_unique<Connection>(options);
+    if (!planner) planner = std::make_unique<Connection>(options, stop.get_token());
     if (cancelled) return;
     auto fields = params;
     fields["filters_complete"] = One(arrow::BooleanScalar(false));
@@ -129,7 +130,7 @@ struct Source final : quixote::BatchSource {
     page = std::make_unique<Page>();
     for (size_t i = 0; i < width; ++i) {
       if (cancelled) return;
-      page->lanes.push_back(std::make_unique<Cursor>(options, cancelled));
+      page->lanes.push_back(std::make_unique<Cursor>(options, cancelled, stop.get_token()));
     }
     fields["execution_id"] = plan->GetColumnByName("execution_id");
     fields["init_opaque_data"] = plan->GetColumnByName("init_opaque_data");
@@ -164,10 +165,26 @@ struct Source final : quixote::BatchSource {
     saved.push_back(item.batch);
   }
   std::optional<quixote::Batch> Next() override {
+    try {
+      return Read();
+    } catch (...) {
+      if (cancelled) return {};
+      throw;
+    }
+  }
+  std::optional<quixote::Batch> Read() {
     if (cancelled) return {};
+    if (!cached && !options.url.empty() && !interrupt.joinable()) {
+      // HTTP stop callbacks can take a socket lock. Dispatch them off the
+      // cancelling thread, sharing one signal across the planner and all lanes.
+      interrupt = std::jthread([this] {
+        cancelled.wait(false);
+        stop.request_stop();
+      });
+    }
     if (request) {
       page = std::make_unique<Page>();
-      page->lanes.push_back(std::make_unique<Cursor>(options, cancelled));
+      page->lanes.push_back(std::make_unique<Cursor>(options, cancelled, stop.get_token()));
       page->lanes.front()->requests.push_back(std::move(request));
     }
     Batch b;
@@ -207,7 +224,14 @@ struct Source final : quixote::BatchSource {
     return Import(columns.empty() ? b : Get(b->SelectColumns(columns)));
   }
   // Quixote can call this concurrently with Next(). Only the reader owns the RPC state.
-  void RequestCancel() noexcept override { cancelled = true; }
+  void RequestCancel() noexcept override {
+    cancelled = true;
+    if (options.url.empty())
+      stop.request_stop();  // Local streams only poll the token.
+    else
+      cancelled.notify_all();
+  }
+  ~Source() override { RequestCancel(); }
 };
 }  // namespace
 std::shared_ptr<quixote::BatchSource> Scan(const Options& options, Fields params, quixote::Schema output,

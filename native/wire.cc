@@ -60,34 +60,80 @@ bool Flag(const Batch& b, const std::string& name) {
   auto a = std::dynamic_pointer_cast<arrow::BooleanArray>(Column(b, name));
   return a && a->IsValid(0) && a->Value(0);
 }
-Connection::Connection(const Options& o) {
+void Connection::Begin() {
+  if (call->stop_token.stop_requested()) throw std::runtime_error("VGI call cancelled");
+  call->deadline = std::chrono::steady_clock::now() + timeout;
+}
+Connection::Connection(const Options& o, std::stop_token stop) : timeout(o.rpc_timeout) {
+  if (timeout.count() <= 0 || timeout > std::chrono::hours(24))
+    throw std::invalid_argument("VGI RPC timeout must be between 1 ms and 24 hours");
+  call->stop_token = stop;
+  Begin();
   if (o.command.empty() == o.url.empty())
     throw std::invalid_argument("Specify one worker command or HTTP URL");
   if (o.url.empty()) {
     rpc::RpcClientOptions cfg;
     cfg.protocol = "vgi.v3";
     cfg.protocol_version = wire::kProtocolVersion;
-    raw = std::make_unique<rpc::RpcClient>(rpc::RpcClient::spawn(o.command, cfg));
+    raw = std::make_unique<rpc::RpcClient>(SpawnWorker(o.command, call), cfg);
   } else {
+    rpc::HttpClientConfig cfg;
+    auto seconds = static_cast<int>(std::chrono::ceil<std::chrono::seconds>(timeout).count());
+    cfg.connection_timeout_seconds = std::min(cfg.connection_timeout_seconds, seconds);
+    cfg.read_timeout_seconds = cfg.write_timeout_seconds = seconds;
     auto builder = rpc::HttpClient::builder(o.url);
-    builder.protocol("vgi.v3").protocol_version(wire::kProtocolVersion);
+    builder.config(cfg).protocol("vgi.v3").protocol_version(wire::kProtocolVersion);
     if (!o.bearer_token.empty()) builder.header("Authorization", "Bearer " + o.bearer_token);
     http = std::make_unique<rpc::HttpClient>(builder.build());
   }
 }
 Batch Connection::Call(const std::string& method, const Batch& b, bool response) {
-  auto r = raw ? raw->call_unary(method, b) : http->call(method, rpc::AnnotatedBatch::data(b));
+  Begin();
+  auto r = raw ? raw->call_unary(method, b)
+               : http->call(method, rpc::AnnotatedBatch::data(b), nullptr, *call);
   if (!response) return {};
   return Decode(Bytes(r.batch, "result"));
 }
 Stream Connection::Init(const Batch& b, bool exchange) {
   auto request = Wrap(b);
+  Begin();
   if (raw)
     return exchange ? raw->open_exchange("init", request, true)
                     : raw->open_producer("init", request, true);
   auto input = rpc::AnnotatedBatch::data(request);
-  return exchange ? http->open_stream_exchange("init", input, nullptr, nullptr, true)
-                  : http->open_producer("init", input, nullptr, true);
+  return exchange ? http->open_stream_exchange("init", input, nullptr, nullptr, true, *call)
+                  : http->open_producer("init", input, nullptr, true, *call);
+}
+std::optional<rpc::AnnotatedBatch> Connection::Tick(Stream& stream) {
+  Begin();
+  return raw ? std::get<rpc::ClientStream>(stream).tick()
+             : std::get<rpc::HttpStreamSession>(stream).tick(*call);
+}
+std::optional<rpc::AnnotatedBatch> Connection::Exchange(Stream& stream, const Batch& data,
+                                                        std::shared_ptr<arrow::KeyValueMetadata> md) {
+  Begin();
+  if (raw) return std::get<rpc::ClientStream>(stream).exchange(data, md);
+  return std::get<rpc::HttpStreamSession>(stream).exchange(rpc::AnnotatedBatch::with_metadata(data, md),
+                                                           *call);
+}
+void Connection::Close(Stream& stream) {
+  Begin();
+  std::visit([](auto& s) { s.close(); }, stream);
+}
+void Connection::Abandon(Stream& stream) noexcept {
+  // The lane is finished and no other thread uses this connection. Give a
+  // healthy subprocess a short chance to finish its IPC stream on LIMIT.
+  // HTTP cancel() starts a new request without a per-call deadline.
+  if (auto* local = std::get_if<rpc::ClientStream>(&stream)) {
+    call->stop_token = {};
+    call->deadline =
+        std::chrono::steady_clock::now() + std::min(timeout, std::chrono::milliseconds(100));
+    try {
+      local->cancel();
+    } catch (...) {
+      // The transport is discarded even if the worker cannot drain.
+    }
+  }
 }
 Batch Export(const quixote::Batch& batch) {
   ArrowSchema schema{};

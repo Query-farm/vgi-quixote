@@ -30,7 +30,7 @@ if [ "${1:-}" = --upstream ]; then
         mv "$tmp/src" "$src"
     fi
     VGI_BUILD_DIR=build/upstream ./scripts/configure-native.sh -Dengine="$src" -DVGI_UPSTREAM=ON "$@"
-    cmake --build build/upstream --target vgi-sql table_source_test catalog_function_test vgi-test \
+    cmake --build build/upstream --target vgi-sql table_source_test catalog_function_test vgi-test vgi-stall-test \
         --parallel "${JOBS:-5}"
     exit
 fi
@@ -47,4 +47,4 @@ if ! git -C .quixote apply --check --reverse "$patch" 2>/dev/null; then
     git -C .quixote apply "$patch"
 fi
 VGI_BUILD_DIR=build/native ./scripts/configure-native.sh -Dengine="$PWD/.quixote" -DVGI_UPSTREAM=OFF "$@"
-cmake --build build/native --target vgi-sql provider_test vgi-test --parallel "${JOBS:-5}"
+cmake --build build/native --target vgi-sql provider_test vgi-test vgi-stall-test --parallel "${JOBS:-5}"

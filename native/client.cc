@@ -431,36 +431,25 @@ quixote::Query Catalog::Exchange(const quixote::Session& session, std::string ki
     do {
       auto data = more ? batch->Slice(0, 0) : batch;
       auto md = more ? arrow::key_value_metadata({"vgi.status"}, {"CONTINUE"}) : nullptr;
-      auto response = std::visit(
-          [&](auto& s) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(s)>, rpc::ClientStream>)
-              return s.exchange(data, md);
-            else
-              return s.exchange(rpc::AnnotatedBatch::with_metadata(data, md));
-          },
-          exchange);
+      auto response = conn.Exchange(exchange, data, md);
       if (!response) throw std::runtime_error("VGI exchange ended before reply");
       out.push_back(Import(response->batch));
       auto meta = response->custom_metadata;
       more = meta && meta->Get("vgi.status").ValueOr("") == "HAVE_MORE_OUTPUT";
     } while (more);
   } while ((batch = Get(input->Next())));
-  std::visit([](auto& s) { s.close(); }, exchange);
+  conn.Close(exchange);
   if (finalize) {
     params["phase"] = Enum("FINALIZE");
     params["execution_id"] = header->GetColumnByName("execution_id");
     params["init_opaque_data"] = header->GetColumnByName("opaque_data");
     auto finish = conn.Init(Row(wire::InitRequest(), params));
-    std::visit(
-        [&](auto& s) {
-          while (!s.finished()) {
-            auto data = s.tick();
-            if (!data) break;
-            out.push_back(Import(data->batch));
-          }
-          s.close();
-        },
-        finish);
+    while (!std::visit([](auto& s) { return s.finished(); }, finish)) {
+      auto data = conn.Tick(finish);
+      if (!data) break;
+      out.push_back(Import(data->batch));
+    }
+    conn.Close(finish);
   }
   return session.FromTable(quixote::Table::FromBatches(ImportSchema(bound.schema), std::move(out)));
 }

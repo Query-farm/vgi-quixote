@@ -7,6 +7,7 @@
 #include <vgi_rpc/http_client.h>
 
 #include <map>
+#include <stop_token>
 
 #include "schemas.h"
 #include "vgi.h"
@@ -45,14 +46,24 @@ inline Batch Wrap(const Batch& b) {
   return Row(wire::CatalogAttachParams(), {{"request", Bin(Encode(b))}});
 }
 using Stream = std::variant<rpc::ClientStream, rpc::HttpStreamSession>;
+rpc::ClientTransport SpawnWorker(const std::vector<std::string>&,
+                                 std::shared_ptr<const rpc::CallOptions>);
 class Connection {
+  std::chrono::milliseconds timeout;
+  std::shared_ptr<rpc::CallOptions> call = std::make_shared<rpc::CallOptions>();
+  void Begin();
   std::unique_ptr<rpc::RpcClient> raw;
   std::unique_ptr<rpc::HttpClient> http;
 
  public:
-  explicit Connection(const Options&);
+  explicit Connection(const Options&, std::stop_token = {});
   Batch Call(const std::string&, const Batch&, bool response = true);
   Stream Init(const Batch&, bool exchange = false);
+  std::optional<rpc::AnnotatedBatch> Tick(Stream&);
+  std::optional<rpc::AnnotatedBatch> Exchange(Stream&, const Batch&,
+                                              std::shared_ptr<arrow::KeyValueMetadata>);
+  void Close(Stream&);
+  void Abandon(Stream&) noexcept;
 };
 quixote::Batch Import(const Batch&);
 quixote::Schema ImportSchema(Schema);

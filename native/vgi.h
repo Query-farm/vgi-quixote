@@ -2,6 +2,7 @@
 #include <arrow/api.h>
 #include <quixote/query.h>
 
+#include <chrono>
 #include <functional>
 
 namespace vq {
@@ -14,6 +15,8 @@ struct Options {
   size_t parallelism = 1;
   size_t cache_bytes = 0;
   std::function<void(const arrow::RecordBatch&)> observe;
+  // Separate budget for each unary request, stream open, or stream turn.
+  std::chrono::milliseconds rpc_timeout{30000};
 };
 
 class Catalog {

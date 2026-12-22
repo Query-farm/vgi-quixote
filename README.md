@@ -7,8 +7,8 @@ running it, and testing it with the C reference worker require no Python.
 
 ## Build and run
 
-Use CMake 3.28+, Ninja, Git and a C++20 compiler. The tested configuration is
-Apple Silicon, macOS 15+, Homebrew LLVM 23, and Arrow 23.0.1. On macOS, set
+Use CMake 3.28+, Ninja, Git and a C++20 compiler on macOS or Linux. The
+macOS build uses Apple Silicon, macOS 15+, Homebrew LLVM 23, and Arrow 23.0.1. Set
 `LLVM_PREFIX` if LLVM is outside `/opt/homebrew/opt/llvm`.
 
 1. Place [vgi-rpc-cpp](https://github.com/Query-farm/vgi-rpc-cpp) in
@@ -37,6 +37,25 @@ The example returns `485`. The worker sends five rows and one column from
 a 100-row table. The trace counts incoming batches before local filtering.
 The CLI prints CSV to stdout. Substitute a worker URL for the executable to
 use HTTP. Set `VGI_BEARER_TOKEN` for an authenticated HTTPS endpoint.
+
+### RPC timeouts and cancellation
+
+Each worker call has a 30-second timeout by default. Set
+`VGI_RPC_TIMEOUT_MS=5000` for the CLI or set
+`options.rpc_timeout = std::chrono::seconds(5)` in C++. The allowed range is
+1 millisecond through 24 hours. The budget starts again for each catalog call,
+stream open, batch exchange or read, and stream close. A long-running query
+can keep streaming as long as each call finishes within its budget.
+
+Cancelling an active scan signals the split planner and all of its readers.
+Local workers communicate over a Unix socket connected to their standard
+input and output. The adapter checks for cancellation at most every 25 ms
+while waiting for socket I/O. It closes the socket, allows 100 ms for exit
+and another 100 ms after SIGTERM, then kills and reaps an unresponsive child.
+HTTP scans use the RPC client's stop token and deadline. Interrupting a request
+locally cannot guarantee that an HTTP service has stopped processing it.
+Quixote session cancellation does not reach catalog lookups during planning
+or standalone `Catalog::Exchange` calls. Those operations use the RPC timeout.
 
 ## Upstream Quixote with catalog support
 
@@ -160,7 +179,7 @@ binding. Grouped aggregates use
 - Split readers retrieve pages lazily and honor the plan's worker cap.
   `parallelism` defaults to one. Use ORDER BY for deterministic ordering.
   LIMIT can stop a scan early. Cancellation signals the reader without
-  closing its connection from another thread. A blocking RPC can delay completion.
+  waiting for worker cleanup on the cancelling thread.
   Arrow buffers and worker memory are outside Quixote's query budget.
 - Set `cache_bytes` to allow one bounded in-memory result per bound producer.
   Only complete, unsplit scans with a worker-provided catalog TTL qualify.
@@ -184,3 +203,20 @@ adding new files to its Git index. The standalone provider test deliberately
 ignores a predicate to verify the engine still filters correctly. The
 [integration tests](native/integration_test.cc) run the same queries over
 subprocess and a temporary loopback HTTP worker.
+
+## Continuous integration
+
+The [native workflow](.github/workflows/native.yml) builds the pinned SDKs
+and tests both Quixote configurations on Ubuntu 24.04 and macOS 15. It
+runs for pushes to `main`, pull requests and manual dispatch. The workflow
+lists the system packages and exact dependency revisions for a clean build.
+The [stalled worker tests](native/stall_test.cc) use a silent loopback HTTP
+peer and a subprocess that ignores SIGTERM. Run them independently after building
+with `ctest --test-dir build/upstream -R vgi_stalled_worker -V`.
+
+## Source notices
+
+The provider patch includes context from [Quixote](https://github.com/kenn-io/quixote)
+under its [MIT license](upstream/QUIXOTE-LICENSE). The protocol layouts in
+[native/schemas.h](native/schemas.h) follow the pinned [VGI C SDK](https://github.com/Query-farm/vgi-c)
+and its [license](upstream/VGI-C-LICENSE).
