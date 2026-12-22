@@ -1,0 +1,59 @@
+#pragma once
+#include <arrow/c/bridge.h>
+#include <arrow/io/api.h>
+#include <arrow/ipc/api.h>
+#include <quixote/interchange.h>
+#include <vgi_rpc/client.h>
+#include <vgi_rpc/http_client.h>
+
+#include <map>
+
+#include "schemas.h"
+#include "vgi.h"
+
+namespace vq {
+namespace rpc = vgi_rpc;
+using Array = std::shared_ptr<arrow::Array>;
+using Schema = std::shared_ptr<arrow::Schema>;
+using Fields = std::map<std::string, Array>;
+inline void Check(const arrow::Status& s) {
+  if (!s.ok()) throw std::runtime_error(s.ToString());
+}
+template <class T>
+T Get(arrow::Result<T> r) {
+  Check(r.status());
+  return std::move(*r);
+}
+inline Array One(const arrow::Scalar& s) { return Get(arrow::MakeArrayFromScalar(s, 1)); }
+inline Array Text(std::string s) { return One(arrow::StringScalar(std::move(s))); }
+inline Array Bin(std::string s) { return One(arrow::BinaryScalar(std::move(s))); }
+inline Array Enum(std::string s) {
+  return Get(arrow::DictionaryArray::FromArrays(One(arrow::Int16Scalar(0)), Text(s)));
+}
+inline Array List(Array a) { return One(arrow::ListScalar(std::move(a))); }
+inline Array Path(const std::string& name) { return List(Text(name)); }
+Batch Row(Schema schema, const Fields& fields);
+std::string Encode(Schema schema, const Batch& b = {});
+inline std::string Encode(const Batch& b) { return Encode(b->schema(), b); }
+Batch Decode(const std::string& bytes);
+Schema ReadSchema(const std::string& bytes);
+std::string Bytes(const Batch& b, const std::string& name);
+std::vector<std::string> Items(const Batch& b, const std::string& name);
+bool Flag(const Batch&, const std::string&);
+inline Array Optional(const Batch& b) { return b ? Bin(Encode(b)) : nullptr; }
+inline Batch Wrap(const Batch& b) {
+  return Row(wire::CatalogAttachParams(), {{"request", Bin(Encode(b))}});
+}
+using Stream = std::variant<rpc::ClientStream, rpc::HttpStreamSession>;
+class Connection {
+  std::unique_ptr<rpc::RpcClient> raw;
+  std::unique_ptr<rpc::HttpClient> http;
+
+ public:
+  explicit Connection(const Options&);
+  Batch Call(const std::string&, const Batch&, bool response = true);
+  Stream Init(const Batch&, bool exchange = false);
+};
+quixote::Batch Import(const Batch&);
+quixote::Schema ImportSchema(Schema);
+}  // namespace vq

@@ -1,0 +1,518 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1f176c9..6d88364 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -89,6 +89,7 @@ add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nest
+   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
+   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
+   src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
++target_sources(quixote_core PRIVATE src/table_provider.cc src/provider_sql.cc)
+ add_library(Quixote::core ALIAS quixote_core)
+ # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
+ set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS
+@@ -193,6 +194,10 @@ target_compile_definitions(quixote_interchange PRIVATE NANOARROW_DLL=)
+ target_link_libraries(quixote_interchange PUBLIC Quixote::core)
+ 
+ if(BUILD_TESTING)
++  add_executable(table_provider_test tests/native/table_provider_test.cc)
++  target_link_libraries(table_provider_test PRIVATE Quixote::interchange)
++  add_test(NAME table_provider_test COMMAND table_provider_test)
++
+   add_executable(group_index_probe EXCLUDE_FROM_ALL benchmarks/group_index_probe.cc)
+   target_link_libraries(group_index_probe PRIVATE Quixote::interchange)
+ endif()
+diff --git a/docs/development-progress.md b/docs/development-progress.md
+index ceeec84..2d9f832 100644
+--- a/docs/development-progress.md
++++ b/docs/development-progress.md
+@@ -10,6 +10,16 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T16:02:00Z" }
+ Quixote is an experimental C++20 query engine for Apache Arrow data and local
+ Parquet files with Python (`quixote-engine`) and C++20 APIs.
+ 
++## Experimental C++ table providers
++
++The standalone provider test covers lazy scans, projected column IDs, repeated
++execution, local checks of ignored predicates and statement-scoped SQL resolution.
++An external Arrow consumer on macOS arm64 read five rows and one column for
++`sum(n) WHERE n >= 95` on a 100-row source, and seven rows for a sparse
++three-key join with bounds 2 and 8. Each execution serializes reads from its
++provider cursor. Provider I/O and external buffers are outside the query budget.
++The API has no Python binding or dynamic plugin ABI.
++
+ ## Current baseline (`8c70ca9`)
+ 
+ - **Arrow interchange and types**: Arrow C Data and C Stream interchange for 19
+diff --git a/include/quixote/provider_sql.h b/include/quixote/provider_sql.h
+new file mode 100644
+index 0000000..72410de
+--- /dev/null
++++ b/include/quixote/provider_sql.h
+@@ -0,0 +1,19 @@
++#pragma once
++#include <functional>
++#include <map>
++#include <variant>
++
++#include "quixote/query.h"
++
++namespace quixote::providers {
++using Argument = std::variant<std::string, int64_t, bool, Query>;
++struct Catalog {
++  // Receives the three components of a fully qualified table reference.
++  std::function<std::optional<Query>(const std::string&, const std::string&, const std::string&)>
++      resolve;
++  // Called during binding. Query arguments are independent SELECTs, without outer scope.
++  std::map<std::string, std::function<Query(const std::vector<Argument>&)>> functions;
++};
++// Resolve external relations for one read-only statement without modifying the session.
++QUIXOTE_EXPORT Query Sql(const Session&, std::string_view statement, const Catalog&);
++}  // namespace quixote::providers
+diff --git a/include/quixote/table_provider.h b/include/quixote/table_provider.h
+new file mode 100644
+index 0000000..3bde6a4
+--- /dev/null
++++ b/include/quixote/table_provider.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include <quixote/query.h>
++
++#include <variant>
++
++namespace quixote::providers {
++// Physical column indices always refer to the provider's complete schema.
++// Predicates are conjunctive pruning hints. The engine rechecks every row.
++struct Predicate {
++  size_t column;
++  // eq, ne, lt, le, gt, ge, is_null or is_not_null. Null tests have no literal.
++  std::string op;
++  std::variant<std::monostate, int64_t, std::string> literal;
++};
++struct Request {
++  std::vector<size_t> columns;
++  std::vector<Predicate> predicates;
++};
++class QUIXOTE_EXPORT TableProvider {
++ public:
++  virtual ~TableProvider() = default;
++  virtual const Schema& schema() const = 0;
++  virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
++  // Return a new source for each execution, in the requested column order.
++  virtual std::shared_ptr<BatchSource> Open(const Request&) const = 0;
++};
++QUIXOTE_EXPORT Query FromProvider(const Session&, std::shared_ptr<const TableProvider>);
++}  // namespace quixote::providers
+diff --git a/src/provider_sql.cc b/src/provider_sql.cc
+new file mode 100644
+index 0000000..0af926d
+--- /dev/null
++++ b/src/provider_sql.cc
+@@ -0,0 +1,105 @@
++#include "quixote/provider_sql.h"
++
++#include "query.h"
++#include "sql/ast.h"
++
++namespace quixote::providers {
++namespace {
++using namespace quixote::sql;
++struct CatalogBinder {
++  const Session& session;
++  const Catalog& catalog;
++  std::map<std::string, Query> tables;
++  void Visit(ExprAst& expr) {
++    if (expr.subquery) Visit(*expr.subquery);
++    for (auto& arg : expr.args) Visit(arg);
++    if (expr.filter) Visit(*expr.filter);
++    if (expr.window) Visit(*expr.window);
++  }
++  void Visit(WindowAst& window) {
++    for (auto& e : window.partition_by) Visit(e);
++    for (auto& o : window.order_by) Visit(o.expr);
++  }
++  void Visit(QueryAst& query) {
++    for (auto& cte : query.ctes) Visit(*cte.query);
++    for (auto& order : query.order_by) Visit(order.expr);
++    if (auto select = std::get_if<SelectAst>(&query.body)) {
++      if (select->from) Visit(*select->from);
++      for (auto& item : select->items) Visit(item.expr);
++      if (select->where) Visit(*select->where);
++      if (select->having) Visit(*select->having);
++      if (select->qualify) Visit(*select->qualify);
++      for (auto& e : select->group_by) Visit(e);
++      for (auto& e : select->distinct_on) Visit(e);
++      for (auto& group : select->grouping_sets)
++        for (auto& e : group) Visit(e);
++      for (auto& window : select->windows) Visit(window.spec);
++    } else if (auto op = std::get_if<SetOpAst>(&query.body)) {
++      Visit(*op->left);
++      Visit(*op->right);
++    } else {
++      for (auto& row : std::get<ValuesAst>(query.body).rows)
++        for (auto& e : row) Visit(e);
++    }
++  }
++  void Visit(TableRefAst& ref) {
++    if (ref.left) Visit(*ref.left);
++    if (ref.right) Visit(*ref.right);
++    if (ref.on) Visit(*ref.on);
++    if (ref.subquery) Visit(*ref.subquery);
++    for (auto& row : ref.values_rows)
++      for (auto& e : row) Visit(e);
++    std::optional<Query> external;
++    if (ref.kind == TableRefKind::Table && !ref.catalog.empty() && catalog.resolve) {
++      external = catalog.resolve(ref.catalog, ref.schema, ref.name);
++    } else if (ref.kind == TableRefKind::TableFunc) {
++      auto fn = catalog.functions.find(ref.name);
++      if (fn == catalog.functions.end()) return;
++      std::vector<Argument> args;
++      for (auto& arg : ref.func_args) {
++        switch (arg.kind) {
++          case ExprKind::ScalarSubquery: {
++            Visit(*arg.subquery);
++            StatementAst input;
++            input.body = *arg.subquery;
++            args.emplace_back(PlanStatement(session, input, tables));
++            break;
++          }
++          case ExprKind::String:
++            args.emplace_back(arg.text);
++            break;
++          case ExprKind::Boolean:
++            args.emplace_back(arg.flag);
++            break;
++          case ExprKind::Number:
++            if (arg.flag || arg.flag2) Fail(arg.pos, "expected an integer literal");
++            args.emplace_back(static_cast<int64_t>(std::stoll(arg.text)));
++            break;
++          default:
++            Fail(arg.pos, "expected a literal or independent subquery");
++        }
++      }
++      external = fn->second(args);
++    }
++    if (!external) return;
++    if (!detail::QueryAccess::BelongsTo(session, *external))
++      Fail(ref.pos, "provider returned a foreign query");
++    if (ref.alias.empty()) ref.alias = ref.name;
++    ref.kind = TableRefKind::Table;
++    ref.catalog.clear();
++    ref.schema.clear();
++    ref.func_args.clear();
++    ref.name = std::string(1, '\0') + "external" + std::to_string(tables.size());
++    tables.emplace(ref.name, *external);
++  }
++};
++}  // namespace
++Query Sql(const Session& session, std::string_view statement, const Catalog& providers) {
++  auto ast = ParseStatement(statement);
++  auto query = std::get_if<QueryAst>(&ast.body);
++  if (!query) throw std::invalid_argument("Expected a read-only query");
++  CatalogBinder binder{session, providers, {}};
++  binder.Visit(*query);
++  return PlanStatement(session, ast, binder.tables);
++}
++}  // namespace quixote::providers
+diff --git a/src/table_provider.cc b/src/table_provider.cc
+new file mode 100644
+index 0000000..1e2cfae
+--- /dev/null
++++ b/src/table_provider.cc
+@@ -0,0 +1,212 @@
++#include "quixote/table_provider.h"
++
++#include <algorithm>
++
++#include "pipeline.h"
++#include "query.h"
++#include "runtime_filter.h"
++#include "scan_predicate.h"
++
++namespace quixote::providers {
++namespace {
++using namespace detail;
++using ExprPtr = std::shared_ptr<const BoundExpr>;
++
++void Translate(const BoundExpr& expr, const ScanProjection& p, Request& request) {
++  auto left = expr.left.get();
++  auto right = expr.right.get();
++  if (!left) return;
++  if (expr.op == Op::IsNull || expr.op == Op::IsNotNull) {
++    if (left->op == Op::Column)
++      request.predicates.push_back(
++          {p.filters.at(left->column), expr.op == Op::IsNull ? "is_null" : "is_not_null", {}});
++    return;
++  }
++  if (expr.op == Op::Between && !expr.value && left->op == Op::Column &&
++      (left->type == Type::Int64 || left->type == Type::Int32) && right->op == Op::Literal &&
++      expr.otherwise->op == Op::Literal && left->type == right->type &&
++      left->type == expr.otherwise->type) {
++    auto i = p.filters.at(left->column);
++    request.predicates.push_back({i, "ge", right->value});
++    request.predicates.push_back({i, "le", expr.otherwise->value});
++    return;
++  }
++  if (!right) return;
++  bool reversed = left->op == Op::Literal;
++  if (reversed) std::swap(left, right);
++  if (left->op != Op::Column || right->op != Op::Literal || left->type != right->type) return;
++  Predicate filter{p.filters.at(left->column), {}, {}};
++  switch (expr.op) {
++    case Op::Less:
++      filter.op = reversed ? "gt" : "lt";
++      break;
++    case Op::LessEqual:
++      filter.op = reversed ? "ge" : "le";
++      break;
++    case Op::Equal:
++      filter.op = "eq";
++      break;
++    case Op::NotEqual:
++      filter.op = "ne";
++      break;
++    default:
++      return;
++  }
++  if (left->type == Type::Int64 || left->type == Type::Int32)
++    filter.literal = right->value;
++  else if (left->type == Type::Utf8 && (filter.op == "eq" || filter.op == "ne"))
++    filter.literal = right->text;
++  else
++    return;
++  request.predicates.push_back(std::move(filter));
++}
++
++class State final : public ScanState {
++  struct Local {
++    std::vector<Column> filters, outputs;
++  };
++  std::shared_ptr<QueryBudget> budget_;
++  BudgetResource scratch_;
++  std::shared_ptr<BatchSource> source_;
++  Schema expected_;
++  std::vector<size_t> filters_, outputs_;
++  std::vector<Local> locals_;
++  std::mutex mutex_;
++  std::optional<Batch> batch_;
++  uint64_t offset_ = 0, ordinal_ = 0;
++  bool done_ = false;
++
++ public:
++  State(std::shared_ptr<QueryBudget> budget, const ScanProjection& p, size_t contexts,
++        const TableProvider& provider, std::span<const ScanKeyFilter> keys)
++      : budget_(std::move(budget)), scratch_(budget_), locals_(contexts) {
++    Request request;
++    auto add = [&](size_t column) {
++      auto& ids = request.columns;
++      auto it = std::find(ids.begin(), ids.end(), column);
++      size_t index = it - ids.begin();
++      if (it == ids.end()) {
++        ids.push_back(column);
++        expected_.fields.push_back(provider.schema().fields.at(column));
++      }
++      return index;
++    };
++    for (auto i : p.filters) filters_.push_back(add(i));
++    for (auto i : p.outputs) outputs_.push_back(add(i));
++    // A count-only query still needs a column to carry the batch length.
++    if (request.columns.empty()) add(0);
++    if (!p.require_positions &&
++        std::ranges::all_of(p.predicates, [](const ExprPtr& e) { return IsNonThrowingScanExpr(*e); }))
++      for (const auto& e : p.predicates) Translate(*e, p, request);
++    // Push a necessary range. Sparse keys still need the engine's membership test.
++    for (auto key : keys) {
++      auto column = p.filters.at(key.column);
++      if (!key.filter->empty() && !p.require_positions) {
++        request.predicates.push_back({column, "ge", key.filter->low});
++        request.predicates.push_back({column, "le", key.filter->high});
++      }
++    }
++    source_ = provider.Open(request);
++    if (!source_ || source_->schema().fields != expected_.fields)
++      throw std::runtime_error("Provider returned a different projected schema");
++  }
++
++  ~State() override {
++    if (source_ && !done_) source_->RequestCancel();
++  }
++
++  ScanResult Next(QueryState& query, size_t context, uint64_t max_rows, ScanWork& work) override {
++    // One serialized cursor per execution. Each context holds its own buffer leases.
++    std::unique_lock lock(mutex_);
++    auto& local = locals_.at(context);
++    local.filters.clear();
++    local.outputs.clear();
++    while (!batch_ || offset_ == batch_->num_rows()) {
++      if (done_ || query.IsTerminal()) return {ScanStatus::Finished, {}, 0, 0};
++      batch_.reset();
++      auto next = source_->Next();
++      if (!next) {
++        done_ = true;
++        return {ScanStatus::Finished, {}, 0, 0};
++      }
++      if (next->schema().fields != expected_.fields)
++        throw std::runtime_error("Provider changed schema during execution");
++      if (!next->num_rows()) continue;
++      batch_ = ImportBatch(budget_, &scratch_, *next);
++      offset_ = 0;
++    }
++    auto cols = Columns(*batch_);
++    auto slice = [&](size_t index) {
++      auto c = cols[index];
++      c.offset += offset_;
++      return c;
++    };
++    for (auto i : filters_) local.filters.push_back(slice(i));
++    for (auto i : outputs_) local.outputs.push_back(slice(i));
++    auto count = std::min(max_rows, batch_->num_rows() - offset_);
++    auto start = ordinal_;
++    offset_ += count;
++    ordinal_ += count;
++    lock.unlock();
++    if (!work.runtime_filters.empty()) {
++      auto& selection = *work.selection;
++      selection.resize(count);
++      size_t active = 0;
++      for (uint32_t row = 0; row < count; ++row) {
++        bool keep = true;
++        for (auto key : work.runtime_filters) {
++          const auto& col = local.filters.at(key.column);
++          auto i = col.offset + row;
++          if (col.validity.size() &&
++              !(std::to_integer<unsigned>(col.validity.data()[i / 8]) & (1u << (i % 8)))) {
++            keep = false;
++            break;
++          }
++          if (!key.filter->Mask(col.values.data() + i * sizeof(int64_t), sizeof(int64_t), 1)) {
++            keep = false;
++            break;
++          }
++        }
++        if (keep) selection[active++] = row;
++      }
++      auto selected = std::span<const uint32_t>(selection).first(active);
++      if (work.filter_plan && !work.filter_plan->predicates.empty())
++        selected = SelectRows(*work.scratch, *work.filter_plan, local.filters, 0, count, selection,
++                              work.filter_profile, SelectedPrefix{0, active});
++      return {ScanStatus::Ready, {}, count, start, selected};
++    }
++    return {ScanStatus::Ready, filters_.empty() ? local.outputs : local.filters, count, start};
++  }
++  std::optional<std::span<const Column>> BorrowOutput(size_t i, uint32_t) override {
++    return locals_.at(i).outputs;
++  }
++  ScanOutput Hydrate(size_t i, uint32_t, std::span<const uint32_t>) override {
++    return {locals_.at(i).outputs, false};
++  }
++};
++
++class Plan final : public ScanPlan {
++  std::shared_ptr<const TableProvider> provider_;
++
++ public:
++  explicit Plan(std::shared_ptr<const TableProvider> p) : provider_(std::move(p)) {}
++  const Schema& schema() const override { return provider_->schema(); }
++  const char* ProfileName() const override { return "TableProvider"; }
++  std::optional<uint64_t> EstimatedRows() const override { return provider_->EstimatedRows(); }
++  bool NeedsRuntimeFilter(size_t column, const RuntimeFilter&) const override {
++    return schema().fields.at(column).type == Type::Int64;
++  }
++  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& p,
++                                  size_t contexts, std::span<const ScanKeyFilter> keys) const override {
++    return std::make_unique<State>(std::move(budget), p, contexts, *provider_, keys);
++  }
++};
++}  // namespace
++
++Query FromProvider(const Session& session, std::shared_ptr<const TableProvider> provider) {
++  if (!provider || provider->schema().fields.empty())
++    throw std::invalid_argument("Provider requires a non-empty schema");
++  auto plan = std::make_shared<Plan>(std::move(provider));
++  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(plan)));
++}
++}  // namespace quixote::providers
+diff --git a/tests/native/table_provider_test.cc b/tests/native/table_provider_test.cc
+new file mode 100644
+index 0000000..424be49
+--- /dev/null
++++ b/tests/native/table_provider_test.cc
+@@ -0,0 +1,80 @@
++// A standalone consumer of the proposed API, independent of Python and VGI.
++#include "quixote/table_provider.h"
++
++#include <quixote/interchange.h>
++
++#include <stdexcept>
++
++#include "quixote/provider_sql.h"
++
++using namespace quixote;
++using namespace quixote::providers;
++
++namespace {
++class Source final : public BatchSource {
++  Schema schema_{{{"x", Type::Int64}}};
++  bool read_ = false;
++
++ public:
++  const Schema& schema() const override { return schema_; }
++  void RequestCancel() noexcept override { read_ = true; }
++  std::optional<Batch> Next() override {
++    if (read_) return {};
++    read_ = true;
++    // Deliberately ignore the predicate. The engine must apply its residual.
++    static const int64_t data[] = {0, 1, 2, 3};
++    const void* buffers[] = {nullptr, data};
++    ArrowSchema field{"l",    "x",     nullptr, ARROW_FLAG_NULLABLE,
++                      0,      nullptr, nullptr, [](ArrowSchema* p) { p->release = nullptr; },
++                      nullptr};
++    ArrowArray array{
++        4, 0, 0, 2, 0, buffers, nullptr, nullptr, [](ArrowArray* p) { p->release = nullptr; }, nullptr};
++    return ImportArray(&field, &array);
++  }
++};
++class Provider final : public TableProvider {
++  Schema schema_{{{"unused", Type::Int64}, {"x", Type::Int64}}};
++
++ public:
++  mutable int opens = 0;
++  const Schema& schema() const override { return schema_; }
++  std::shared_ptr<BatchSource> Open(const Request& request) const override {
++    if (request.columns != std::vector<size_t>{1} || request.predicates.size() != 1)
++      throw std::runtime_error("bad projection or predicate count");
++    const auto& p = request.predicates.front();
++    if (p.column != 1 || p.op != "ge" || std::get<int64_t>(p.literal) != 2)
++      throw std::runtime_error("wrong predicate coordinates");
++    ++opens;
++    return std::make_shared<Source>();
++  }
++};
++}  // namespace
++
++int main() {
++  Session session(Runtime::Make());
++  auto provider = std::make_shared<Provider>();
++  session.RegisterQuery("numbers", FromProvider(session, provider));
++  auto query = session.Sql("SELECT x FROM numbers WHERE x >= 2");
++  if (provider->opens) return 1;
++  for (int i = 0; i < 2; ++i)
++    if (query.Collect().num_rows() != 2) return 2;
++  if (provider->opens != 2) return 3;
++  Catalog catalog;
++  catalog.resolve = [&](const std::string& name, const std::string& schema,
++                        const std::string& table) -> std::optional<Query> {
++    if (name == "external" && schema == "data" && table == "numbers")
++      return FromProvider(session, provider);
++    return {};
++  };
++  catalog.functions["provider_identity"] = [](const std::vector<Argument>& args) {
++    if (args.size() != 2 || std::get<int64_t>(args[0]) != 42)
++      throw std::runtime_error("unexpected provider arguments");
++    return std::get<Query>(args[1]);
++  };
++  auto resolved = Sql(session,
++                      "SELECT x FROM provider_identity(42, "
++                      "(SELECT x FROM external.data.numbers WHERE x >= 2))",
++                      catalog);
++  if (provider->opens != 2 || resolved.Collect().num_rows() != 2) return 4;
++  return provider->opens == 3 ? 0 : 5;
++}
