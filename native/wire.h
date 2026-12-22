@@ -46,12 +46,17 @@ inline Batch Wrap(const Batch& b) {
   return Row(wire::CatalogAttachParams(), {{"request", Bin(Encode(b))}});
 }
 using Stream = std::variant<rpc::ClientStream, rpc::HttpStreamSession>;
-rpc::ClientTransport SpawnWorker(const std::vector<std::string>&,
-                                 std::shared_ptr<const rpc::CallOptions>);
+struct SubprocessIO {
+  std::stop_token stop;
+  std::chrono::seconds write_timeout;
+  std::optional<std::chrono::steady_clock::time_point> drain_deadline;
+};
+rpc::ClientTransport SpawnWorker(const std::vector<std::string>&, std::shared_ptr<const SubprocessIO>);
 class Connection {
-  std::chrono::milliseconds timeout;
-  std::shared_ptr<rpc::CallOptions> call = std::make_shared<rpc::CallOptions>();
-  void Begin();
+  std::shared_ptr<SubprocessIO> io;
+  std::chrono::seconds http_timeout;
+  std::stop_token stop;
+  rpc::CallOptions HttpCall() const;
   std::unique_ptr<rpc::RpcClient> raw;
   std::unique_ptr<rpc::HttpClient> http;
 

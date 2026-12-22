@@ -36,7 +36,9 @@ void Stall(const char* executable, bool http, bool cancel, bool large = false) {
   // the test itself accepts the connection and deliberately never responds.
   Descriptor listener, peer, marker;
   vq::Options options;
-  options.rpc_timeout = cancel ? 15s : 1s;
+  const bool local_read = !http && !large;
+  // Keep timeouts longer than the cancellation assertion for HTTP and writes.
+  if (!cancel || local_read) options.http_timeout = options.subprocess_write_timeout = 1s;
   if (http) {
     listener.fd = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in addr{};
@@ -68,6 +70,10 @@ void Stall(const char* executable, bool http, bool cancel, bool large = false) {
   WaitReadable(peer.fd);
   char byte;
   Require(::read(peer.fd, &byte, 1) == 1, "peer disconnected before sending");
+  if (local_read) {
+    Require(read.wait_for(1250ms) == std::future_status::timeout,
+            "subprocess read ended at the HTTP or write timeout");
+  }
   if (cancel) {
     start = Clock::now();
     source->RequestCancel();
@@ -77,15 +83,17 @@ void Stall(const char* executable, bool http, bool cancel, bool large = false) {
   } else {
     bool timed_out = false;
     try {
-      read.get();
+      (void)read.get();
     } catch (const vq::rpc::HttpClientError& e) {
-      timed_out = e.kind() == vq::rpc::HttpClientErrorKind::TIMEOUT;
+      timed_out = http && e.kind() == vq::rpc::HttpClientErrorKind::TIMEOUT;
       if (!timed_out) throw;
     } catch (const std::exception& e) {
-      timed_out = std::string_view(e.what()).find("deadline exceeded") != std::string_view::npos;
+      timed_out =
+          !http && large &&
+          std::string_view(e.what()).find("subprocess write timed out") != std::string_view::npos;
       if (!timed_out) throw;
     }
-    Require(timed_out && Clock::now() - start >= 900ms, "expected a deadline error");
+    Require(timed_out && Clock::now() - start >= 900ms, "expected a transport timeout");
   }
   source.reset();
   auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
@@ -104,8 +112,11 @@ int main(int argc, char** argv) try {
     sleep(20);
     return 1;
   }
+  const vq::Options defaults;
+  Require(defaults.subprocess_write_timeout == 60s && defaults.http_timeout == 300s,
+          "unexpected transport timeout defaults");
+  Stall(argv[0], false, true);
   for (bool cancel : {true, false}) {
-    Stall(argv[0], false, cancel);
     Stall(argv[0], false, cancel, true);
     Stall(argv[0], true, cancel);
   }

@@ -1,4 +1,7 @@
 #include "wire.h"
+
+#include <limits>
+
 namespace vq {
 Batch Row(Schema schema, const Fields& fields) {
   arrow::ArrayVector columns;
@@ -60,26 +63,31 @@ bool Flag(const Batch& b, const std::string& name) {
   auto a = std::dynamic_pointer_cast<arrow::BooleanArray>(Column(b, name));
   return a && a->IsValid(0) && a->Value(0);
 }
-void Connection::Begin() {
-  if (call->stop_token.stop_requested()) throw std::runtime_error("VGI call cancelled");
-  call->deadline = std::chrono::steady_clock::now() + timeout;
+rpc::CallOptions Connection::HttpCall() const {
+  auto call = rpc::CallOptions::with_timeout(http_timeout);
+  call.stop_token = stop;
+  return call;
 }
-Connection::Connection(const Options& o, std::stop_token stop) : timeout(o.rpc_timeout) {
-  if (timeout.count() <= 0 || timeout > std::chrono::hours(24))
-    throw std::invalid_argument("VGI RPC timeout must be between 1 ms and 24 hours");
-  call->stop_token = stop;
-  Begin();
+Connection::Connection(const Options& o, std::stop_token token)
+    : http_timeout(o.http_timeout), stop(token) {
+  if (stop.stop_requested()) throw std::runtime_error("VGI call cancelled");
   if (o.command.empty() == o.url.empty())
     throw std::invalid_argument("Specify one worker command or HTTP URL");
   if (o.url.empty()) {
+    if (o.subprocess_write_timeout.count() <= 0 ||
+        o.subprocess_write_timeout.count() > std::numeric_limits<int>::max())
+      throw std::invalid_argument("VGI subprocess write timeout must be a positive int in seconds");
+    io = std::make_shared<SubprocessIO>(SubprocessIO{stop, o.subprocess_write_timeout, {}});
     rpc::RpcClientOptions cfg;
     cfg.protocol = "vgi.v3";
     cfg.protocol_version = wire::kProtocolVersion;
-    raw = std::make_unique<rpc::RpcClient>(SpawnWorker(o.command, call), cfg);
+    raw = std::make_unique<rpc::RpcClient>(SpawnWorker(o.command, io), cfg);
   } else {
+    if (http_timeout.count() <= 0 || http_timeout.count() > std::numeric_limits<int>::max())
+      throw std::invalid_argument("VGI HTTP timeout must be a positive int in seconds");
     rpc::HttpClientConfig cfg;
-    auto seconds = static_cast<int>(std::chrono::ceil<std::chrono::seconds>(timeout).count());
-    cfg.connection_timeout_seconds = std::min(cfg.connection_timeout_seconds, seconds);
+    auto seconds = static_cast<int>(http_timeout.count());
+    cfg.connection_timeout_seconds = seconds;
     cfg.read_timeout_seconds = cfg.write_timeout_seconds = seconds;
     auto builder = rpc::HttpClient::builder(o.url);
     builder.config(cfg).protocol("vgi.v3").protocol_version(wire::kProtocolVersion);
@@ -88,36 +96,31 @@ Connection::Connection(const Options& o, std::stop_token stop) : timeout(o.rpc_t
   }
 }
 Batch Connection::Call(const std::string& method, const Batch& b, bool response) {
-  Begin();
   auto r = raw ? raw->call_unary(method, b)
-               : http->call(method, rpc::AnnotatedBatch::data(b), nullptr, *call);
+               : http->call(method, rpc::AnnotatedBatch::data(b), nullptr, HttpCall());
   if (!response) return {};
   return Decode(Bytes(r.batch, "result"));
 }
 Stream Connection::Init(const Batch& b, bool exchange) {
   auto request = Wrap(b);
-  Begin();
   if (raw)
     return exchange ? raw->open_exchange("init", request, true)
                     : raw->open_producer("init", request, true);
   auto input = rpc::AnnotatedBatch::data(request);
-  return exchange ? http->open_stream_exchange("init", input, nullptr, nullptr, true, *call)
-                  : http->open_producer("init", input, nullptr, true, *call);
+  return exchange ? http->open_stream_exchange("init", input, nullptr, nullptr, true, HttpCall())
+                  : http->open_producer("init", input, nullptr, true, HttpCall());
 }
 std::optional<rpc::AnnotatedBatch> Connection::Tick(Stream& stream) {
-  Begin();
   return raw ? std::get<rpc::ClientStream>(stream).tick()
-             : std::get<rpc::HttpStreamSession>(stream).tick(*call);
+             : std::get<rpc::HttpStreamSession>(stream).tick(HttpCall());
 }
 std::optional<rpc::AnnotatedBatch> Connection::Exchange(Stream& stream, const Batch& data,
                                                         std::shared_ptr<arrow::KeyValueMetadata> md) {
-  Begin();
   if (raw) return std::get<rpc::ClientStream>(stream).exchange(data, md);
   return std::get<rpc::HttpStreamSession>(stream).exchange(rpc::AnnotatedBatch::with_metadata(data, md),
-                                                           *call);
+                                                           HttpCall());
 }
 void Connection::Close(Stream& stream) {
-  Begin();
   std::visit([](auto& s) { s.close(); }, stream);
 }
 void Connection::Abandon(Stream& stream) noexcept {
@@ -125,9 +128,8 @@ void Connection::Abandon(Stream& stream) noexcept {
   // healthy subprocess a short chance to finish its IPC stream on LIMIT.
   // HTTP cancel() starts a new request without a per-call deadline.
   if (auto* local = std::get_if<rpc::ClientStream>(&stream)) {
-    call->stop_token = {};
-    call->deadline =
-        std::chrono::steady_clock::now() + std::min(timeout, std::chrono::milliseconds(100));
+    io->stop = {};
+    io->drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     try {
       local->cancel();
     } catch (...) {

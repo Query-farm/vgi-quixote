@@ -15,8 +15,9 @@ struct Options {
   size_t parallelism = 1;
   size_t cache_bytes = 0;
   std::function<void(const arrow::RecordBatch&)> observe;
-  // Separate budget for each unary request, stream open, or stream turn.
-  std::chrono::milliseconds rpc_timeout{30000};
+  // Subprocess reads wait for data or cancellation, regardless of these limits.
+  std::chrono::seconds subprocess_write_timeout{60};
+  std::chrono::seconds http_timeout{300};
 };
 
 class Catalog {

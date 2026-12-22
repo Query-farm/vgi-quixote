@@ -14,13 +14,13 @@ int main(int argc, char** argv) try {
   else
     o.command = {worker};
   if (auto token = std::getenv("VGI_BEARER_TOKEN")) o.bearer_token = token;
-  if (auto value = std::getenv("VGI_RPC_TIMEOUT_MS")) {
+  if (auto value = std::getenv("VGI_HTTP_TIMEOUT_SECONDS"); value && !o.url.empty()) {
     int timeout;
     auto end = value + std::char_traits<char>::length(value);
     auto [ptr, ec] = std::from_chars(value, end, timeout);
-    if (ec != std::errc{} || ptr != end || timeout <= 0 || timeout > 86400000)
-      throw std::invalid_argument("VGI_RPC_TIMEOUT_MS must be an integer from 1 through 86400000");
-    o.rpc_timeout = std::chrono::milliseconds(timeout);
+    if (ec != std::errc{} || ptr != end || timeout <= 0)
+      throw std::invalid_argument("VGI_HTTP_TIMEOUT_SECONDS must be a positive integer");
+    o.http_timeout = std::chrono::seconds(timeout);
   }
   if (std::getenv("VGI_QUIXOTE_TRACE"))
     o.observe = [](auto& b) {

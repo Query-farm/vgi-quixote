@@ -28,7 +28,7 @@ void CheckSystem(int error) {
 struct Worker {
   int sockets[2]{-1, -1};
   pid_t pid = -1;
-  std::shared_ptr<const rpc::CallOptions> call;
+  std::shared_ptr<const SubprocessIO> io;
   bool failed = false;
 
   bool Reaped() const {
@@ -96,16 +96,24 @@ struct Worker {
     sockets[1] = -1;
   }
 
-  // One absolute deadline spans the entire RPC, even when the peer trickles bytes.
+  // Bound each write across partial sends. A healthy worker may take arbitrarily
+  // long to produce its next batch. Only an abandoned stream has a read deadline.
   arrow::Result<int64_t> Transfer(void* data, int64_t size, bool write) {
     if (failed) return arrow::Status::IOError("VGI subprocess connection closed");
     failed = true;  // Never reuse a partially read or written stream after an error.
+    auto deadline = io->drain_deadline;
+    if (write && !deadline) deadline = Clock::now() + io->write_timeout;
     int64_t pos = 0;
     while (pos < size) {
-      if (call->stop_token.stop_requested()) return arrow::Status::Cancelled("VGI call cancelled");
-      auto left = std::chrono::ceil<std::chrono::milliseconds>(*call->deadline - Clock::now());
-      // The SDK treats Arrow IOErrors while reading a schema as a clean EOF.
-      if (left <= 0ms) return arrow::Status::ExecutionError("VGI subprocess deadline exceeded");
+      if (io->stop.stop_requested()) return arrow::Status::Cancelled("VGI call cancelled");
+      auto wait = 25ms;
+      if (deadline) {
+        auto left = std::chrono::ceil<std::chrono::milliseconds>(*deadline - Clock::now());
+        if (left <= 0ms)
+          return arrow::Status::IOError(io->drain_deadline ? "VGI subprocess drain timed out"
+                                                           : "VGI subprocess write timed out");
+        wait = std::min(wait, left);
+      }
       auto p = static_cast<char*>(data) + pos;
       size_t len = std::min<int64_t>(size - pos, 1 << 20);
       int flags = MSG_DONTWAIT;
@@ -125,7 +133,7 @@ struct Worker {
       if (errno != EAGAIN && errno != EWOULDBLOCK)
         return arrow::Status::IOError("VGI worker I/O: ", std::generic_category().message(errno));
       pollfd fd{sockets[0], static_cast<short>(write ? POLLOUT : POLLIN), 0};
-      if (poll(&fd, 1, static_cast<int>(std::min(left, 25ms).count())) < 0 && errno != EINTR)
+      if (poll(&fd, 1, static_cast<int>(wait.count())) < 0 && errno != EINTR)
         return arrow::Status::IOError("VGI worker poll: ", std::generic_category().message(errno));
     }
     failed = false;
@@ -173,9 +181,9 @@ struct Output final : Endpoint<arrow::io::OutputStream> {
 }  // namespace
 
 rpc::ClientTransport SpawnWorker(const std::vector<std::string>& args,
-                                 std::shared_ptr<const rpc::CallOptions> call) {
+                                 std::shared_ptr<const SubprocessIO> io) {
   auto worker = std::make_shared<Worker>();
-  worker->call = std::move(call);
+  worker->io = std::move(io);
   worker->Start(args);
   return rpc::ClientTransport::from_streams(std::make_shared<Input>(worker),
                                             std::make_shared<Output>(worker));

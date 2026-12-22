@@ -38,14 +38,17 @@ a 100-row table. The trace counts incoming batches before local filtering.
 The CLI prints CSV to stdout. Substitute a worker URL for the executable to
 use HTTP. Set `VGI_BEARER_TOKEN` for an authenticated HTTPS endpoint.
 
-### RPC timeouts and cancellation
+### Worker timeouts and cancellation
 
-Each worker call has a 30-second timeout by default. Set
-`VGI_RPC_TIMEOUT_MS=5000` for the CLI or set
-`options.rpc_timeout = std::chrono::seconds(5)` in C++. The allowed range is
-1 millisecond through 24 hours. The budget starts again for each catalog call,
-stream open, batch exchange or read, and stream close. A long-running query
-can keep streaming as long as each call finishes within its budget.
+Local reads wait until the worker responds, disconnects or the scan is
+cancelled. Each subprocess write has a 60-second timeout, configurable in
+C++ with `options.subprocess_write_timeout`.
+
+HTTP requests have a 300-second timeout by default. Each request gets a fresh
+timeout, so a query can stream for longer. Set `VGI_HTTP_TIMEOUT_SECONDS=60`
+in the CLI or `options.http_timeout = std::chrono::seconds(60)` in C++.
+Both timeout settings take positive whole seconds. The adapter no longer
+uses `VGI_RPC_TIMEOUT_MS` or `options.rpc_timeout`.
 
 Cancelling an active scan signals the split planner and all of its readers.
 Local workers communicate over a Unix socket connected to their standard
@@ -55,7 +58,8 @@ and another 100 ms after SIGTERM, then kills and reaps an unresponsive child.
 HTTP scans use the RPC client's stop token and deadline. Interrupting a request
 locally cannot guarantee that an HTTP service has stopped processing it.
 Quixote session cancellation does not reach catalog lookups during planning
-or standalone `Catalog::Exchange` calls. Those operations use the RPC timeout.
+or standalone `Catalog::Exchange` calls. Those operations can wait indefinitely
+if a local worker stops responding.
 
 ## Upstream Quixote with catalog support
 
