@@ -1,0 +1,87 @@
+name: Native VGI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      JOBS: 3
+      VCPKG_MAX_CONCURRENCY: 3
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vgi-quixote
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Query-farm/vgi-c
+          ref: 69ba438781f34ad348088b135473b70765b8d6c3
+          path: vgi-c
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Query-farm/vgi-rpc-c
+          ref: 9163859cdc960891c09b7d753bf08de5a3dd15e1
+          path: vgi-rpc-c
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Query-farm/vgi-rpc-cpp
+          ref: 08951ccd7ebd4661655765e733388ce371894a7a
+          path: vgi-rpc-c++
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: 05442024c3fda64320bd25d2251cc9807b84fb6f
+          path: vgi-rpc-c++/vcpkg
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config autoconf automake libtool bison \
+            libjson-c-dev libsodium-dev libsqlite3-dev libevent-dev libcurl4-openssl-dev \
+            libzstd-dev liblz4-dev zlib1g-dev libssl-dev
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install cmake ninja pkgconf autoconf automake libtool bison llvm \
+            json-c libsodium sqlite libevent curl zstd lz4 openssl@3
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "LLVM_PREFIX=$(brew --prefix llvm)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix sqlite)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ matrix.os }}-${{ runner.arch }}-05442024-${{ hashFiles('vgi-rpc-c++/vcpkg.json', 'vgi-rpc-c++/vcpkg-overlays/**') }}
+      - name: Install RPC dependencies
+        working-directory: vgi-rpc-c++
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          cmake --preset release -G Ninja
+      - name: Test upstream Quixote with the catalog proposal
+        working-directory: vgi-quixote
+        run: ./scripts/test-native.sh --upstream -j2
+      - name: Test the provider fork
+        working-directory: vgi-quixote
+        run: ./scripts/test-native.sh -j2
