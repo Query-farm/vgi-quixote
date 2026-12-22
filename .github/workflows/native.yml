@@ -58,15 +58,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build pkg-config autoconf automake libtool bison \
+          sudo apt-get install -y cmake ninja-build pkg-config autoconf automake libtool bison flex \
             libjson-c-dev libsodium-dev libsqlite3-dev libevent-dev libcurl4-openssl-dev \
             libzstd-dev liblz4-dev zlib1g-dev libssl-dev
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
         run: |
-          brew install cmake ninja pkgconf autoconf automake libtool bison llvm \
+          brew install cmake ninja pkgconf autoconf automake libtool bison flex llvm \
             json-c libsodium sqlite libevent curl zstd lz4 openssl@3
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
           echo "LLVM_PREFIX=$(brew --prefix llvm)" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix sqlite)/lib/pkgconfig" >> "$GITHUB_ENV"
       - uses: actions/cache@v4
