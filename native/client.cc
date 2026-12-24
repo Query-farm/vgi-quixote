@@ -1,3 +1,5 @@
+#include <arrow/compute/api.h>
+
 #include <algorithm>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -5,7 +7,10 @@
 #include <unordered_map>
 
 #include "scan.h"
-#ifndef VGI_UPSTREAM
+#ifdef VGI_UPSTREAM
+#include <quixote/error.h>
+#include <quixote/sql.h>
+#else
 #include <quixote/table_provider.h>
 #endif
 
@@ -15,7 +20,7 @@ namespace {
 struct Predicate {
   size_t column;
   std::string op;
-  std::variant<std::monostate, int64_t, std::string> literal;
+  std::variant<std::monostate, int64_t, std::string, std::vector<std::string>> literal;
 };
 #else
 using quixote::providers::Predicate;
@@ -51,11 +56,27 @@ Array Filters(Schema schema, const std::vector<Predicate>& predicates) {
     Json expr;
     if (std::holds_alternative<std::monostate>(f.literal)) {
       expr = {{"node", "is_null"}, {"expression", col}, {"negated", f.op == "is_not_null"}};
+#ifdef VGI_UPSTREAM
+    } else if (auto set = std::get_if<std::vector<std::string>>(&f.literal)) {
+      arrow::StringBuilder strings;
+      Check(strings.AppendValues(*set));
+      auto items = Get(strings.Finish());
+      if (field->type()->id() == arrow::Type::LARGE_STRING)
+        items = Get(arrow::compute::Cast(*items, field->type()));
+      auto list = List(items);
+      auto n = values.size() - 1;
+      fields.push_back(arrow::field("value_" + std::to_string(n), list->type()));
+      values.push_back(list);
+      expr = {{"node", "in"},
+              {"expression", col},
+              {"negated", f.op == "not_in"},
+              {"set", {{"kind", "literal"}, {"value_ref", n}}}};
+#endif
     } else {
       int n = values.size() - 1;
       fields.push_back(arrow::field("value_" + std::to_string(n), field->type()));
       if (auto s = std::get_if<std::string>(&f.literal))
-        values.push_back(Text(*s));
+        values.push_back(One(*Get(arrow::StringScalar(*s).CastTo(field->type()))));
       else {
         auto value = std::get<int64_t>(f.literal);
         if (field->type()->id() == arrow::Type::DATE32)
@@ -129,19 +150,41 @@ struct Producer {
 };
 #ifdef VGI_UPSTREAM
 quixote::Query FromProducer(const quixote::Session& session, std::shared_ptr<Producer> p) {
-  return session.FromSource(p->output, [p](const quixote::ScanRequest& request) {
-    std::vector<Predicate> predicates;
-    for (const auto& range : request.ranges) {
-      if (range.min) predicates.push_back({range.column, "ge", *range.min});
-      if (range.max) predicates.push_back({range.column, "le", *range.max});
-    }
-    return p->Open(request.columns, predicates);
-  });
+  return session.FromSource(
+      p->output,
+      [p](const quixote::ScanRequest& request) {
+        std::vector<Predicate> predicates;
+        using Nulls = quixote::ScanRequest::Filter::Nulls;
+        for (const auto& f : request.filters) {
+          const auto column = f.column;
+          const auto before = predicates.size();
+          if (f.min)
+            predicates.push_back({column, f.min->inclusive ? "ge" : "gt", f.min->value.as_int64()});
+          if (f.max)
+            predicates.push_back({column, f.max->inclusive ? "le" : "lt", f.max->value.as_int64()});
+          const bool exclude = !f.none_of.empty();
+          const auto& values = exclude ? f.none_of : f.one_of;
+          if (values.size() == 1) {
+            predicates.push_back(
+                {column, exclude ? "ne" : "eq", std::string(values.front().as_string())});
+          } else if (!values.empty()) {
+            std::vector<std::string> strings;
+            for (const auto& value : values) strings.emplace_back(value.as_string());
+            predicates.push_back({column, exclude ? "not_in" : "in", std::move(strings)});
+          }
+          // A comparison already excludes NULL. Avoid sending a redundant null test.
+          if (before == predicates.size() && f.nulls != Nulls::Any)
+            predicates.push_back({column, f.nulls == Nulls::Only ? "is_null" : "is_not_null", {}});
+        }
+        return p->Open(request.columns, predicates);
+      },
+      {.estimated_rows = p->rows, .allow_join_bounds = p->options.allow_join_bounds});
 }
 #else
 struct ForkProvider final : quixote::providers::TableProvider {
   std::shared_ptr<Producer> producer;
   const quixote::Schema& schema() const override { return producer->output; }
+  bool AllowJoinBounds() const override { return producer->options.allow_join_bounds; }
   std::optional<uint64_t> EstimatedRows() const override { return producer->rows; }
   std::shared_ptr<quixote::BatchSource> Open(const quixote::providers::Request& request) const override {
     return producer->Open(request.columns, request.predicates);
@@ -176,28 +219,28 @@ struct Catalog::Impl : std::enable_shared_from_this<Catalog::Impl> {
     } catch (...) {
     }
   }
-  std::vector<Batch> ListObjects(std::string path, std::string kind) {
+  std::vector<Batch> ListObjects(Connection& conn, std::string path, std::string kind) {
     Fields fields{{"attach_opaque_data", token}, {"path", Path(path)}};
     bool table = kind == "TABLE";
     if (!table) fields["type"] = Enum(kind);
-    auto r = client.Call(table ? "catalog_schema_contents_tables" : "catalog_schema_contents_functions",
-                         Row(table ? wire::CatalogSchemaContentsTablesParams()
-                                   : wire::CatalogSchemaContentsFunctionsParams(),
-                             fields));
+    auto r = conn.Call(table ? "catalog_schema_contents_tables" : "catalog_schema_contents_functions",
+                       Row(table ? wire::CatalogSchemaContentsTablesParams()
+                                 : wire::CatalogSchemaContentsFunctionsParams(),
+                           fields));
     std::vector<Batch> out;
     for (auto& bytes : Items(r, "items")) out.push_back(Decode(bytes));
     return out;
   }
-  quixote::Query Make(const quixote::Session& session, std::string path, std::string name,
-                      const Args& args, Batch branch = {}) {
+  quixote::Query Make(Connection& conn, const quixote::Session& session, std::string path,
+                      std::string name, const Args& args, Batch branch = {}) {
     auto p = std::make_shared<Producer>();
     p->options = options;
     p->attachment = shared_from_this();
     std::vector<Batch> matches;
-    for (auto& item : ListObjects(path, "TABLE_FUNCTION"))
+    for (auto& item : ListObjects(conn, path, "TABLE_FUNCTION"))
       if (Bytes(item, "name") == name) matches.push_back(item);
     if (matches.empty() && branch && !default_schema.empty() && path != default_schema)
-      return Make(session, default_schema, name, args, branch);
+      return Make(conn, session, default_schema, name, args, branch);
     if (matches.empty()) throw std::runtime_error("Unknown VGI function: " + path + "." + name);
     auto all = [&](auto fn) { return std::all_of(matches.begin(), matches.end(), fn); };
     p->projection = all([](auto& f) { return Flag(f, "projection_pushdown"); });
@@ -231,7 +274,7 @@ struct Catalog::Impl : std::enable_shared_from_this<Catalog::Impl> {
         throw std::invalid_argument("Too many producer arguments");
       encoded = Arguments(args, fields);
     }
-    p->binding = Bind(client, options,
+    p->binding = Bind(conn, options,
                       {{"function_name", Text(name)},
                        {"schema_path", Path(path)},
                        {"arguments", encoded},
@@ -239,6 +282,29 @@ struct Catalog::Impl : std::enable_shared_from_this<Catalog::Impl> {
                        {"attach_opaque_data", token}});
     p->output = ImportSchema(p->binding.schema);
     return FromProducer(session, std::move(p));
+  }
+  std::optional<quixote::Query> Lookup(Connection& conn, const quixote::Session& session,
+                                       const std::string& path, const std::string& name) {
+    Batch plan;
+    try {
+      plan = conn.Call(
+          "catalog_table_scan_branches_get",
+          Row(wire::CatalogTableScanBranchesGetParams(),
+              {{"attach_opaque_data", token}, {"schema_path", Path(path)}, {"name", Text(name)}}));
+    } catch (const rpc::RemoteStatus& status) {
+      if (status.error_code() == "NOT_FOUND") return {};
+      throw;
+    }
+    auto branches = Items(plan, "branches");
+    if (branches.size() != 1 || !Items(plan, "required_extensions").empty())
+      throw std::runtime_error("Expected one VGI scan branch");
+    auto b = Decode(branches.front());
+    for (auto field : {"branch_filter", "source_table", "format_name"})
+      if (auto a = b->GetColumnByName(field); a && a->IsValid(0))
+        throw std::runtime_error(std::string("Unsupported branch: ") + field);
+    auto parts = Items(b, "schema_path");
+    if (parts.size() != 1) throw std::runtime_error("Expected a single VGI schema");
+    return Make(conn, session, parts.front(), Bytes(b, "function_name"), {}, b);
   }
 };
 Catalog::Catalog(Options options, std::string name)
@@ -257,13 +323,13 @@ std::vector<std::string> Catalog::Schemas() const {
 std::vector<std::string> Catalog::Objects(std::string path, std::string kind) const {
   std::lock_guard lock(impl_->mutex);
   std::vector<std::string> names;
-  for (auto& b : impl_->ListObjects(path, kind)) names.push_back(Bytes(b, "name"));
+  for (auto& b : impl_->ListObjects(impl_->client, path, kind)) names.push_back(Bytes(b, "name"));
   return names;
 }
 quixote::Query Catalog::Function(const quixote::Session& session, std::string path, std::string name,
                                  Args args) const {
   std::lock_guard lock(impl_->mutex);
-  return impl_->Make(session, path, name, args);
+  return impl_->Make(impl_->client, session, path, name, args);
 }
 quixote::Query Catalog::Table(const quixote::Session& session, std::string path,
                               std::string name) const {
@@ -274,27 +340,79 @@ quixote::Query Catalog::Table(const quixote::Session& session, std::string path,
 std::optional<quixote::Query> Catalog::Lookup(const quixote::Session& session, const std::string& path,
                                               const std::string& name) const {
   std::lock_guard lock(impl_->mutex);
-  Batch plan;
-  try {
-    plan = impl_->client.Call(
-        "catalog_table_scan_branches_get",
-        Row(wire::CatalogTableScanBranchesGetParams(),
-            {{"attach_opaque_data", impl_->token}, {"schema_path", Path(path)}, {"name", Text(name)}}));
-  } catch (const rpc::RemoteStatus& status) {
-    if (status.error_code() == "NOT_FOUND") return {};
-    throw;
-  }
-  auto branches = Items(plan, "branches");
-  if (branches.size() != 1 || !Items(plan, "required_extensions").empty())
-    throw std::runtime_error("Expected one VGI scan branch");
-  auto b = Decode(branches.front());
-  for (auto field : {"branch_filter", "source_table", "format_name"})
-    if (auto a = b->GetColumnByName(field); a && a->IsValid(0))
-      throw std::runtime_error(std::string("Unsupported branch: ") + field);
-  auto parts = Items(b, "schema_path");
-  if (parts.size() != 1) throw std::runtime_error("Expected a single VGI schema");
-  return impl_->Make(session, parts.front(), Bytes(b, "function_name"), {}, b);
+  return impl_->Lookup(impl_->client, session, path, name);
 }
+#ifdef VGI_UPSTREAM
+void Catalog::Register(quixote::Session& session) const {
+  session.RegisterCatalog(name_, [attachment = impl_](const quixote::BindContext& context,
+                                                      std::string_view schema, std::string_view table) {
+    // An interrupted IPC stream cannot be reused. Isolate the statement from
+    // concurrent lookups and keep the attachment connection for detach.
+    Interrupt interrupt(attachment->options);
+    auto callback = context.cancel().OnCancel([&] { interrupt.Cancel(); });
+    if (interrupt.cancelled)
+      throw quixote::EngineError(quixote::ErrorCode::Cancelled, "VGI lookup cancelled");
+    Connection connection(attachment->options, interrupt.Start());
+    return attachment->Lookup(connection, context.session(), std::string(schema), std::string(table));
+  });
+}
+
+namespace {
+class ScalarEvaluator final : public quixote::FunctionEvaluator {
+  std::shared_ptr<void> attachment;
+  Options options;
+  Fields params;
+  Interrupt interrupt;
+  std::optional<Connection> connection;
+  std::optional<Stream> stream;
+
+ public:
+  ScalarEvaluator(std::shared_ptr<void> owner, const Options& o, Fields args)
+      : attachment(std::move(owner)), options(o), params(std::move(args)), interrupt(o) {}
+  ~ScalarEvaluator() override {
+    if (stream) connection->Abandon(*stream);
+  }
+  void RequestCancel() noexcept override { interrupt.Cancel(); }
+  quixote::Batch Evaluate(const quixote::Batch& arguments) override {
+    try {
+      if (!interrupt.cancelled) {
+        auto batch = Export(arguments);
+        if (!stream) {
+          connection.emplace(options, interrupt.Start());
+          params["input_schema"] = Bin(Encode(batch->schema()));
+          auto bound = Bind(*connection, options, std::move(params));
+          stream.emplace(connection->Init(Row(wire::InitRequest(), bound.Init()), true));
+        }
+        auto result = connection->Exchange(*stream, batch, nullptr);
+        if (!result || !result->batch || result->batch->num_columns() != 1 ||
+            result->batch->num_rows() != batch->num_rows())
+          throw std::runtime_error("Expected one VGI scalar result per input row");
+        if (options.observe) options.observe(*result->batch);
+        return Import(result->batch);
+      }
+    } catch (...) {
+      if (!interrupt.cancelled) throw;
+    }
+    throw quixote::EngineError(quixote::ErrorCode::Cancelled, "VGI scalar cancelled");
+  }
+};
+}  // namespace
+
+void Catalog::RegisterScalar(quixote::Session& session, std::string sql_name, std::string schema,
+                             std::string function, std::vector<quixote::Type> arguments,
+                             quixote::Type result) const {
+  Fields params{{"attach_opaque_data", impl_->token},
+                {"schema_path", Path(schema)},
+                {"function_name", Text(function)},
+                {"function_type", Enum("SCALAR")},
+                {"arguments", Arguments({})}};
+  session.RegisterFunction(std::move(sql_name), std::move(arguments), result,
+                           [attachment = impl_, params = std::move(params)] {
+                             return std::make_shared<ScalarEvaluator>(attachment, attachment->options,
+                                                                      params);
+                           });
+}
+#endif
 }  // namespace vq
 
 namespace vq {
@@ -407,7 +525,7 @@ quixote::Query Catalog::Exchange(const quixote::Session& session, std::string ki
   bool scalar = kind == "scalar", finalize = false;
   // The input columns are supplied by input_schema. Only constants belong in arguments.
   if (!scalar)
-    for (auto& item : impl_->ListObjects(path, "TABLE_FUNCTION"))
+    for (auto& item : impl_->ListObjects(conn, path, "TABLE_FUNCTION"))
       if (Bytes(item, "name") == name) finalize |= Flag(item, "has_finalize");
   base["arguments"] = Arguments({});
   base["function_type"] = Enum(scalar ? "SCALAR" : "TABLE");

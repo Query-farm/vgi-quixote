@@ -1,16 +1,6 @@
 #include "vgi.h"
 
-#ifdef VGI_UPSTREAM
-namespace vq {
-void Catalog::Register(quixote::Session& session) const {
-  // The session owns the resolver. Keep the attachment, never the session, alive.
-  session.RegisterCatalog(name_,
-                          [catalog = *this, &session](std::string_view schema, std::string_view table) {
-                            return catalog.Lookup(session, std::string(schema), std::string(table));
-                          });
-}
-}  // namespace vq
-#else
+#ifndef VGI_UPSTREAM
 #include <quixote/provider_sql.h>
 
 #include <algorithm>

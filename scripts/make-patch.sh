@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-base=$(cat upstream/quixote-revision)
+base=$(cat upstream/fork-revision)
 # Include committed changes and new files already added to the index.
 patch=$(mktemp)
 trap 'rm -f "$patch"' EXIT

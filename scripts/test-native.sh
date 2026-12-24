@@ -15,12 +15,12 @@ if [ -z "${VGI_TEST_WORKER:-}" ]; then
     cmake --build build/worker --target vgi-example-worker --parallel "${JOBS:-5}"
     VGI_TEST_WORKER="$PWD/build/worker/example-worker/vgi-example-worker"
 fi
-if [ "${1:-}" = --upstream ]; then
-    shift
-    dir=build/upstream
-    ./scripts/build.sh --upstream "-DVGI_TEST_WORKER=$VGI_TEST_WORKER"
-else
-    dir=build/native
-    ./scripts/build.sh "-DVGI_TEST_WORKER=$VGI_TEST_WORKER"
-fi
+dir=build/native
+case "${1:-}" in
+    --fork|--upstream)
+        dir=build/${1#--}
+        ./scripts/build.sh "$1" "-DVGI_TEST_WORKER=$VGI_TEST_WORKER"
+        shift ;;
+    *) ./scripts/build.sh "-DVGI_TEST_WORKER=$VGI_TEST_WORKER" ;;
+esac
 exec ctest --test-dir "$dir" --output-on-failure --no-tests=error "$@"

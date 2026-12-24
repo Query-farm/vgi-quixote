@@ -18,6 +18,8 @@ struct Options {
   // Subprocess reads wait for data or cancellation, regardless of these limits.
   std::chrono::seconds subprocess_write_timeout{60};
   std::chrono::seconds http_timeout{300};
+  // May disclose keys from another table to this worker.
+  bool allow_join_bounds = false;
 };
 
 class Catalog {
@@ -33,6 +35,8 @@ class Catalog {
                           std::vector<std::string> groups = {}) const;
 #ifdef VGI_UPSTREAM
   void Register(quixote::Session&) const;
+  void RegisterScalar(quixote::Session&, std::string sql_name, std::string schema, std::string function,
+                      std::vector<quixote::Type> arguments, quixote::Type result) const;
 #else
   quixote::Query Sql(const quixote::Session&, std::string_view sql) const;
 #endif

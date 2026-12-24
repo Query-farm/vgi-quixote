@@ -91,9 +91,9 @@ struct Page {
 };
 
 struct Source final : quixote::BatchSource {
-  std::atomic<bool> cancelled{false};
-  std::stop_source stop;
-  std::jthread interrupt;
+  explicit Source(const Options& o) : interrupt(o), options(o) {}
+  Interrupt interrupt;
+  const std::atomic<bool>& cancelled = interrupt.cancelled;
   Options options;
   Fields params;
   quixote::Schema output;
@@ -111,7 +111,7 @@ struct Source final : quixote::BatchSource {
   bool cached = false;
   const quixote::Schema& schema() const override { return output; }
   void Plan() {
-    if (!planner) planner = std::make_unique<Connection>(options, stop.get_token());
+    if (!planner) planner = std::make_unique<Connection>(options, interrupt.Start());
     if (cancelled) return;
     auto fields = params;
     fields["filters_complete"] = One(arrow::BooleanScalar(false));
@@ -130,7 +130,7 @@ struct Source final : quixote::BatchSource {
     page = std::make_unique<Page>();
     for (size_t i = 0; i < width; ++i) {
       if (cancelled) return;
-      page->lanes.push_back(std::make_unique<Cursor>(options, cancelled, stop.get_token()));
+      page->lanes.push_back(std::make_unique<Cursor>(options, cancelled, interrupt.Start()));
     }
     fields["execution_id"] = plan->GetColumnByName("execution_id");
     fields["init_opaque_data"] = plan->GetColumnByName("init_opaque_data");
@@ -174,17 +174,9 @@ struct Source final : quixote::BatchSource {
   }
   std::optional<quixote::Batch> Read() {
     if (cancelled) return {};
-    if (!cached && !options.url.empty() && !interrupt.joinable()) {
-      // HTTP stop callbacks can take a socket lock. Dispatch them off the
-      // cancelling thread, sharing one signal across the planner and all lanes.
-      interrupt = std::jthread([this] {
-        cancelled.wait(false);
-        stop.request_stop();
-      });
-    }
     if (request) {
       page = std::make_unique<Page>();
-      page->lanes.push_back(std::make_unique<Cursor>(options, cancelled, stop.get_token()));
+      page->lanes.push_back(std::make_unique<Cursor>(options, cancelled, interrupt.Start()));
       page->lanes.front()->requests.push_back(std::move(request));
     }
     Batch b;
@@ -224,21 +216,14 @@ struct Source final : quixote::BatchSource {
     return Import(columns.empty() ? b : Get(b->SelectColumns(columns)));
   }
   // Quixote can call this concurrently with Next(). Only the reader owns the RPC state.
-  void RequestCancel() noexcept override {
-    cancelled = true;
-    if (options.url.empty())
-      stop.request_stop();  // Local streams only poll the token.
-    else
-      cancelled.notify_all();
-  }
+  void RequestCancel() noexcept override { interrupt.Cancel(); }
   ~Source() override { RequestCancel(); }
 };
 }  // namespace
 std::shared_ptr<quixote::BatchSource> Scan(const Options& options, Fields params, quixote::Schema output,
                                            std::vector<int> columns, bool splits,
                                            std::shared_ptr<Cache> cache) {
-  auto s = std::make_shared<Source>();
-  s->options = options;
+  auto s = std::make_shared<Source>(options);
   s->output = std::move(output);
   s->columns = std::move(columns);
   if (splits) {

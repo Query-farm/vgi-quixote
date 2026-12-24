@@ -14,6 +14,8 @@ int main(int argc, char** argv) try {
   else
     o.command = {worker};
   if (auto token = std::getenv("VGI_BEARER_TOKEN")) o.bearer_token = token;
+  if (auto value = std::getenv("VGI_ALLOW_JOIN_BOUNDS"))
+    o.allow_join_bounds = std::string_view(value) == "1";
   if (auto value = std::getenv("VGI_HTTP_TIMEOUT_SECONDS"); value && !o.url.empty()) {
     int timeout;
     auto end = value + std::char_traits<char>::length(value);

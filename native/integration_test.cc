@@ -1,6 +1,9 @@
 #include <quixote/error.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <mutex>
@@ -26,6 +29,95 @@ Values Read(const quixote::Query& query, int column = 0) {
   return result;
 }
 #ifdef VGI_UPSTREAM
+// Stall calls made after attach. Only pause the server owned by test-http.sh,
+// never an external endpoint supplied to vgi-test.
+void TestStalledCalls(Options options) {
+  using namespace std::chrono_literals;
+  pid_t server = 0;
+  if (!options.url.empty()) {
+    auto pid = std::getenv("VGI_TEST_HTTP_PID");
+    if (!pid) return;
+    server = std::stoi(pid);
+    Require(server > 1, "invalid test server");
+    options.http_timeout = 10s;
+  }
+  char dir[] = "/tmp/vgi-quixote-XXXXXX";
+  Require(mkdtemp(dir), "temporary directory");
+  std::string gate = std::string(dir) + "/stall";
+  if (!server)
+    options.command = {"/bin/sh", "-c", R"(if [ -f "$1" ]; then exec sleep 12; fi; exec "$2")",
+                       "worker",  gate, options.command.front()};
+  quixote::Session session(quixote::Runtime::Make());
+  Catalog catalog(options, "stalled");
+  catalog.Register(session);
+  catalog.RegisterScalar(session, "vgi_double", "main", "double", {quixote::Type::Int64},
+                         quixote::Type::Int64);
+  const auto lookup = "select count(*) from stalled.data.filter_echo_table";
+  const auto scalar = "select vgi_double(42)";
+  for (auto statement : {lookup, scalar}) {
+    if (server)
+      Require(kill(server, SIGSTOP) == 0, "pause HTTP worker");
+    else
+      Require(std::ofstream(gate).good(), "stall subprocess");
+    auto call = std::async(std::launch::async, [&] {
+      try {
+        Read(session.Sql(statement));
+      } catch (const quixote::EngineError& e) {
+        if (e.code() == quixote::ErrorCode::Cancelled) return;
+        throw;
+      }
+      throw std::runtime_error("expected cancelled statement");
+    });
+    auto before = call.wait_for(300ms);
+    auto start = std::chrono::steady_clock::now();
+    session.Cancel();
+    auto returned = std::chrono::steady_clock::now();
+    auto after = call.wait_for(2s);
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    if (server)
+      Require(kill(server, SIGCONT) == 0, "resume HTTP worker");
+    else
+      Require(unlink(gate.c_str()) == 0, "resume subprocess");
+    Require(before == std::future_status::timeout, "call did not stall");
+    Require(returned - start < 250ms && after == std::future_status::ready, "cancel stalled call");
+    call.get();
+    std::cout << (statement == lookup ? "lookup" : "scalar") << " cancellation "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
+    Require(Read(session.Sql(statement)) == Values{statement == lookup ? "100" : "84"},
+            "failed to reuse session after cancellation");
+  }
+  rmdir(dir);
+}
+
+void TestScalar(Options options) {
+  using quixote::Type;
+  std::vector<int64_t> sizes;
+  options.observe = [&](const auto& batch) { sizes.push_back(batch.num_rows()); };
+  quixote::Session session(quixote::Runtime::Make());
+  Catalog catalog(options, "functions");
+  catalog.RegisterScalar(session, "vgi_double", "main", "double", {Type::Int64}, Type::Int64);
+  catalog.RegisterScalar(session, "vgi_add", "main", "add_values", {Type::Int64, Type::Int64},
+                         Type::Int64);
+  auto filtered =
+      session.Sql("select vgi_double(n) from (values (1),(NULL),(3)) t(n) where n>1 or n is null");
+  filtered.Explain();
+  Require(sizes.empty(), "scalar evaluated while planning");
+  Require(Read(filtered) == Values{"null", "6"}, "scalar nulls");
+  Require(std::accumulate(sizes.begin(), sizes.end(), int64_t{0}) == 2, "scalar should run after WHERE");
+  Require(Read(session.Sql("select vgi_add(4, 7)")) == Values{"11"}, "two scalar arguments");
+  auto query = session.Sql("select sum(vgi_double(i)) from range(100000) t(i)");
+  Require(session.UnregisterFunction("vgi_double"), "unregister scalar");
+  for (int i = 0; i < 2; ++i) {
+    sizes.clear();
+    Require(Read(query) == Values{"9999900000"}, "multi-batch scalar result");
+    Require(sizes.size() > 1 && std::accumulate(sizes.begin(), sizes.end(), int64_t{0}) == 100000,
+            "scalar batch count");
+    std::cout << "scalar run " << i + 1 << " batch sizes";
+    for (auto size : sizes) std::cout << " " << size;
+    std::cout << std::endl;
+  }
+}
+
 void TestCancellation(Options options) {
   // Hold the I/O thread inside the first Next() until Cancel() has returned.
   std::promise<void> entered, resume;
@@ -71,10 +163,8 @@ int main(int argc, char** argv) try {
 #ifdef VGI_UPSTREAM
   catalog.Register(session);
   auto sql = [&](std::string_view statement) { return session.Sql(statement); };
-  constexpr int string_rows = 100, join_rows = 100;
 #else
   auto sql = [&](std::string_view statement) { return catalog.Sql(session, statement); };
-  constexpr int string_rows = 1, join_rows = 7;
 #endif
   auto expect = [&](std::string_view statement, Values values) {
     auto actual = Read(sql(statement));
@@ -116,6 +206,8 @@ int main(int argc, char** argv) try {
   Require(session.UnregisterCatalog("temporary"), "unregister");
   Require(Read(retained) == Values{"485"}, "attachment after unregister");
   TestCancellation(options);
+  TestStalledCalls(options);
+  TestScalar(options);
 #endif
   transfers.clear();
   expect("select median(n) from example.data.filter_echo_table where n>=95", {"97"});
@@ -133,7 +225,7 @@ int main(int argc, char** argv) try {
   expect("select n from example.data.filter_echo_table where n<2 or n>98 order by n", {"0", "1", "99"});
   transfers.clear();
   expect("select s from example.data.filter_echo_table where s='row_7'", {"row_7"});
-  Require(transferred() == string_rows, "string predicate transfer");
+  Require(transferred() == 1, "string predicate transfer");
   std::cout << "string equality transferred " << transferred() << " rows\n";
   expect("select s from example.data.filter_echo_table where s='row_7' and n>1", {"row_7"});
   expect("select count(*) from example.data.filter_echo_table where n>500", {"0"});
@@ -142,8 +234,39 @@ int main(int argc, char** argv) try {
       "select n from example.data.filter_echo_table join (values (2),(5),(8)) as keys(k) on n=k order "
       "by n",
       {"2", "5", "8"});
-  Require(transferred() == join_rows, "runtime range");
+  Require(transferred() == 100, "runtime range");
   std::cout << "sparse join transferred " << transferred() << " rows\n";
+  auto trusted = options;
+  trusted.allow_join_bounds = true;
+  auto trusted_table = Catalog(trusted, "trusted").Table(session, "data", "filter_echo_table");
+  session.RegisterQuery("trusted_events", trusted_table);
+  transfers.clear();
+  expect("select n from trusted_events join (values (2),(5),(8)) as keys(k) on n=k order by n",
+         {"2", "5", "8"});
+  Require(transferred() == 7, "opt-in join bounds");
+  std::cout << "opt-in sparse join transferred " << transferred() << " rows\n";
+#ifdef VGI_UPSTREAM
+  auto nullable = catalog.Function(session, "main", "bool_filter_echo", {arrow::MakeScalar(int64_t(9))});
+  session.RegisterQuery("flags", nullable);
+  transfers.clear();
+  expect("select n from flags where flag is null order by n", {"2", "5", "8"});
+  Require(transferred() == 3, "nullable boolean IS NULL");
+  transfers.clear();
+  expect("select count(*) from flags where flag is not null", {"6"});
+  Require(transferred() == 6, "nullable boolean IS NOT NULL");
+  transfers.clear();
+  expect("select count(*) from events where s <> 'row_7'", {"99"});
+  Require(transferred() == 99, "string inequality");
+  transfers.clear();
+  expect("select count(*) from events where s <> 'row_7' and s <> 'row_9'", {"98"});
+  Require(transferred() == 98, "multiple exclusions");
+  expect("select pushed_filters from events where s is not null limit 1", {"s IS NOT NULL"});
+  transfers.clear();
+  expect("select count(*) from events where s is null", {"0"});
+  Require(transferred() == 0, "null filter");
+  expect("select count(*) from events where s=''", {"0"});
+  expect("select count(*) from events where s='row_7' and s='row_8'", {"0"});
+#endif
   expect(
       "select sum(n) from example.data.filter_echo_table join (values (2),(5),(8)) as keys(k) on n=k "
       "where n>=4",

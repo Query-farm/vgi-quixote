@@ -80,9 +80,9 @@ jobs:
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
           ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
           cmake --preset release -G Ninja
-      - name: Test upstream Quixote with the catalog proposal
-        working-directory: vgi-quixote
-        run: ./scripts/test-native.sh --upstream -j2
-      - name: Test the provider fork
+      - name: Test upstream Quixote with native catalogs and scalars
         working-directory: vgi-quixote
         run: ./scripts/test-native.sh -j2
+      - name: Test the provider fork
+        working-directory: vgi-quixote
+        run: ./scripts/test-native.sh --fork -j2

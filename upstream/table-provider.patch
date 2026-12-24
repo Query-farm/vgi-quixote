@@ -69,10 +69,10 @@ index 0000000..72410de
 +}  // namespace quixote::providers
 diff --git a/include/quixote/table_provider.h b/include/quixote/table_provider.h
 new file mode 100644
-index 0000000..3bde6a4
+index 0000000..8682d04
 --- /dev/null
 +++ b/include/quixote/table_provider.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,29 @@
 +#pragma once
 +#include <quixote/query.h>
 +
@@ -96,6 +96,7 @@ index 0000000..3bde6a4
 +  virtual ~TableProvider() = default;
 +  virtual const Schema& schema() const = 0;
 +  virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
++  virtual bool AllowJoinBounds() const { return false; }
 +  // Return a new source for each execution, in the requested column order.
 +  virtual std::shared_ptr<BatchSource> Open(const Request&) const = 0;
 +};
@@ -214,7 +215,7 @@ index 0000000..0af926d
 +}  // namespace quixote::providers
 diff --git a/src/table_provider.cc b/src/table_provider.cc
 new file mode 100644
-index 0000000..1e2cfae
+index 0000000..40510d8
 --- /dev/null
 +++ b/src/table_provider.cc
 @@ -0,0 +1,212 @@
@@ -321,7 +322,7 @@ index 0000000..1e2cfae
 +    // Push a necessary range. Sparse keys still need the engine's membership test.
 +    for (auto key : keys) {
 +      auto column = p.filters.at(key.column);
-+      if (!key.filter->empty() && !p.require_positions) {
++      if (provider.AllowJoinBounds() && !key.filter->empty() && !p.require_positions) {
 +        request.predicates.push_back({column, "ge", key.filter->low});
 +        request.predicates.push_back({column, "le", key.filter->high});
 +      }

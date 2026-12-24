@@ -6,8 +6,10 @@
 #include <vgi_rpc/client.h>
 #include <vgi_rpc/http_client.h>
 
+#include <atomic>
 #include <map>
 #include <stop_token>
+#include <thread>
 
 #include "schemas.h"
 #include "vgi.h"
@@ -46,6 +48,37 @@ inline Batch Wrap(const Batch& b) {
   return Row(wire::CatalogAttachParams(), {{"request", Bin(Encode(b))}});
 }
 using Stream = std::variant<rpc::ClientStream, rpc::HttpStreamSession>;
+// Only the owner starts I/O. Cancel can run on any thread, even before Start.
+// HTTP stop callbacks may take socket locks, so dispatch them off Quixote's
+// cancelling thread. A local worker just polls the token.
+class Interrupt {
+  std::stop_source stop;
+  std::jthread dispatcher;
+  const bool http;
+
+ public:
+  std::atomic<bool> cancelled{false};
+  explicit Interrupt(const Options& options) : http(!options.url.empty()) {}
+  std::stop_token Start() {
+    if (http && !dispatcher.joinable())
+      dispatcher = std::jthread([this] {
+        cancelled.wait(false);
+        stop.request_stop();
+      });
+    return stop.get_token();
+  }
+  void Cancel() noexcept {
+    cancelled = true;
+    if (http)
+      cancelled.notify_all();
+    else
+      stop.request_stop();
+  }
+  ~Interrupt() {
+    Cancel();
+    if (dispatcher.joinable()) dispatcher.join();
+  }
+};
 struct SubprocessIO {
   std::stop_token stop;
   std::chrono::seconds write_timeout;
